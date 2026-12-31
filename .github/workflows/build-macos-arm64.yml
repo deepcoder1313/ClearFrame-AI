@@ -1,0 +1,110 @@
+name: Build ClearFrame AI for Apple Silicon
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos-arm64:
+    # GitHub's standard macOS 15 runner is Apple Silicon (arm64).
+    runs-on: macos-15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify Apple Silicon runner
+        run: |
+          test "$(uname -m)" = "arm64"
+          python -c "import platform; print('Build architecture:', platform.machine())"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch torchvision
+          python -m pip install -r requirements-macos.txt
+
+      - name: Download RVM source and pretrained weights for offline app use
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import shutil
+          import torch
+
+          # This downloads and caches the official RVM MobileNetV3 source and weights.
+          torch.hub.load(
+              "PeterL1n/RobustVideoMatting",
+              "mobilenetv3",
+              pretrained=True,
+              trust_repo=True,
+          )
+
+          hub = Path(torch.hub.get_dir())
+          repos = [p for p in (hub / "hub").glob("peterl1n_robustvideomatting_*")
+                   if (p / "hubconf.py").is_file()]
+          if not repos:
+              raise RuntimeError("Torch Hub did not cache the RVM source repository.")
+          repo = max(repos, key=lambda p: p.stat().st_mtime)
+
+          checkpoint = hub / "checkpoints" / "rvm_mobilenetv3.pth"
+          if not checkpoint.is_file():
+              raise RuntimeError(f"RVM checkpoint not found: {checkpoint}")
+
+          destination = Path("third_party")
+          (destination / "weights").mkdir(parents=True, exist_ok=True)
+          if (destination / "rvm").exists():
+              shutil.rmtree(destination / "rvm")
+          shutil.copytree(
+              repo, destination / "rvm",
+              ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc")
+          )
+          shutil.copy2(checkpoint, destination / "weights" / checkpoint.name)
+          print("Bundled RVM source from:", repo)
+          print("Bundled RVM weights:", checkpoint.stat().st_size, "bytes")
+          PY
+
+      - name: Build application bundle
+        run: |
+          pyinstaller --noconfirm --clean --windowed --onedir \
+            --name "ClearFrame AI" \
+            --collect-all torch \
+            --collect-all torchvision \
+            --collect-all cv2 \
+            --collect-all imageio_ffmpeg \
+            --collect-all PySide6 \
+            --add-data "third_party/rvm:third_party/rvm" \
+            --add-data "third_party/weights:third_party/weights" \
+            --hidden-import clearframe.remove_background \
+            clearframe/desktop.py
+
+      - name: Verify app bundle and architecture
+        run: |
+          test -d "dist/ClearFrame AI.app"
+          find "dist/ClearFrame AI.app" -type f -name "Python" -o -name "python3" || true
+          file "dist/ClearFrame AI.app/Contents/MacOS/ClearFrame AI" || true
+
+      - name: Create DMG
+        run: |
+          mkdir -p dist/dmg
+          cp -R "dist/ClearFrame AI.app" dist/dmg/
+          hdiutil create -volname "ClearFrame AI" \
+            -srcfolder dist/dmg -ov -format UDZO \
+            "dist/ClearFrameAI_M1.dmg"
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClearFrameAI_M1_dmg
+          path: dist/ClearFrameAI_M1.dmg
+          if-no-files-found: error
