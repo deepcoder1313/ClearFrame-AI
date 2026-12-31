@@ -13,7 +13,6 @@ permissions:
 
 jobs:
   build-macos-arm64:
-    # GitHub's standard macOS 15 runner is Apple Silicon (arm64).
     runs-on: macos-15
     steps:
       - name: Check out source
@@ -35,43 +34,32 @@ jobs:
           python -m pip install torch torchvision
           python -m pip install -r requirements-macos.txt
 
-      - name: Download RVM source and pretrained weights for offline app use
+      - name: Download RVM source and pretrained weights
+        run: |
+          set -euo pipefail
+          mkdir -p third_party/weights
+          git clone --depth 1 --branch master https://github.com/PeterL1n/RobustVideoMatting.git third_party/rvm
+          curl --fail --location --retry 3 \
+            https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3.pth \
+            --output third_party/weights/rvm_mobilenetv3.pth
+          test -s third_party/rvm/hubconf.py
+          test -s third_party/weights/rvm_mobilenetv3.pth
+          echo "RVM source and checkpoint downloaded."
+          du -h third_party/weights/rvm_mobilenetv3.pth
+
+      - name: Smoke-test bundled RVM loading
         run: |
           python - <<'PY'
           from pathlib import Path
-          import shutil
           import torch
 
-          # This downloads and caches the official RVM MobileNetV3 source and weights.
-          torch.hub.load(
-              "PeterL1n/RobustVideoMatting",
-              "mobilenetv3",
-              pretrained=True,
-              trust_repo=True,
-          )
-
-          hub = Path(torch.hub.get_dir())
-          repos = [p for p in (hub / "hub").glob("peterl1n_robustvideomatting_*")
-                   if (p / "hubconf.py").is_file()]
-          if not repos:
-              raise RuntimeError("Torch Hub did not cache the RVM source repository.")
-          repo = max(repos, key=lambda p: p.stat().st_mtime)
-
-          checkpoint = hub / "checkpoints" / "rvm_mobilenetv3.pth"
-          if not checkpoint.is_file():
-              raise RuntimeError(f"RVM checkpoint not found: {checkpoint}")
-
-          destination = Path("third_party")
-          (destination / "weights").mkdir(parents=True, exist_ok=True)
-          if (destination / "rvm").exists():
-              shutil.rmtree(destination / "rvm")
-          shutil.copytree(
-              repo, destination / "rvm",
-              ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc")
-          )
-          shutil.copy2(checkpoint, destination / "weights" / checkpoint.name)
-          print("Bundled RVM source from:", repo)
-          print("Bundled RVM weights:", checkpoint.stat().st_size, "bytes")
+          repo = Path("third_party/rvm").resolve()
+          weights = Path("third_party/weights/rvm_mobilenetv3.pth")
+          model = torch.hub.load(str(repo), "mobilenetv3", pretrained=False, source="local")
+          state = torch.load(weights, map_location="cpu", weights_only=True)
+          model.load_state_dict(state)
+          model.eval()
+          print("RVM model and pretrained weights loaded successfully.")
           PY
 
       - name: Build application bundle
@@ -88,11 +76,11 @@ jobs:
             --hidden-import clearframe.remove_background \
             clearframe/desktop.py
 
-      - name: Verify app bundle and architecture
+      - name: Verify app bundle
         run: |
           test -d "dist/ClearFrame AI.app"
-          find "dist/ClearFrame AI.app" -type f -name "Python" -o -name "python3" || true
-          file "dist/ClearFrame AI.app/Contents/MacOS/ClearFrame AI" || true
+          test -f "dist/ClearFrame AI.app/Contents/Info.plist"
+          echo "Application bundle created."
 
       - name: Create DMG
         run: |
@@ -101,6 +89,7 @@ jobs:
           hdiutil create -volname "ClearFrame AI" \
             -srcfolder dist/dmg -ov -format UDZO \
             "dist/ClearFrameAI_M1.dmg"
+          test -s "dist/ClearFrameAI_M1.dmg"
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
