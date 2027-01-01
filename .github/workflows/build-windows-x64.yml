@@ -1,0 +1,95 @@
+name: Build ClearFrame AI for Windows x64
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify Windows architecture
+        run: |
+          python -c "import platform; print('Build architecture:', platform.machine()); assert platform.machine().lower() in ('amd64', 'x86_64')"
+
+      - name: Install CPU PyTorch and application dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements-windows.txt
+
+      - name: Download RVM source and pretrained weights
+        run: |
+          New-Item -ItemType Directory -Force -Path third_party/weights | Out-Null
+          git clone --depth 1 --branch master https://github.com/PeterL1n/RobustVideoMatting.git third_party/rvm
+          curl.exe --fail --location --retry 3 https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3.pth --output third_party/weights/rvm_mobilenetv3.pth
+          if (!(Test-Path "third_party/rvm/hubconf.py")) { throw "RVM source download failed." }
+          if (!(Test-Path "third_party/weights/rvm_mobilenetv3.pth")) { throw "RVM checkpoint download failed." }
+          Get-Item third_party/weights/rvm_mobilenetv3.pth | Select-Object Name, Length
+
+      - name: Smoke-test RVM model and ProRes encoder
+        run: |
+          @'
+          from pathlib import Path
+          import subprocess
+          import torch
+          import imageio_ffmpeg
+
+          repo = Path("third_party/rvm").resolve()
+          weights = Path("third_party/weights/rvm_mobilenetv3.pth")
+          model = torch.hub.load(str(repo), "mobilenetv3", pretrained=False, source="local")
+          state = torch.load(weights, map_location="cpu", weights_only=True)
+          model.load_state_dict(state)
+          model.eval()
+          print("RVM model and pretrained weights loaded successfully.")
+
+          ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+          result = subprocess.run([ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True, check=True)
+          if "prores_ks" not in result.stdout:
+              raise RuntimeError("The bundled FFmpeg does not include the ProRes encoder required for alpha video.")
+          print("FFmpeg ProRes encoder is available.")
+          '@ | python -
+
+      - name: Build portable Windows application
+        run: |
+          pyinstaller --noconfirm --clean --windowed --onedir `
+            --name "ClearFrame AI" `
+            --collect-all torch `
+            --collect-all torchvision `
+            --collect-all cv2 `
+            --collect-all imageio_ffmpeg `
+            --collect-all PySide6 `
+            --add-data "third_party/rvm;third_party/rvm" `
+            --add-data "third_party/weights;third_party/weights" `
+            --hidden-import clearframe.remove_background `
+            clearframe/desktop.py
+
+      - name: Verify and archive portable app
+        run: |
+          if (!(Test-Path "dist/ClearFrame AI/ClearFrame AI.exe")) { throw "ClearFrame AI.exe was not created." }
+          Compress-Archive -Path "dist/ClearFrame AI" -DestinationPath "dist/ClearFrameAI_Windows_x64.zip" -CompressionLevel Optimal -Force
+          if (!(Test-Path "dist/ClearFrameAI_Windows_x64.zip")) { throw "Portable Windows archive was not created." }
+          Get-Item "dist/ClearFrameAI_Windows_x64.zip" | Select-Object Name, Length
+
+      - name: Upload Windows app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClearFrameAI_Windows_x64_portable
+          path: dist/ClearFrameAI_Windows_x64.zip
+          if-no-files-found: error
+          retention-days: 90
