@@ -14,25 +14,39 @@ from clearframe.remove_background import process_video
 class Worker(QThread):
     succeeded = Signal(str)
     failed = Signal(str)
+    status_changed = Signal(str)
+    progress_changed = Signal(int, int)
 
     def __init__(self, source: str, destination: str):
         super().__init__()
         self.source = source
         self.destination = destination
 
+    def report_progress(self, message: str, current: int, total: int):
+        self.status_changed.emit(message)
+        if total > 0:
+            self.progress_changed.emit(current, total)
+
     def run(self):
         try:
-            process_video(Path(self.source), Path(self.destination), "cpu")
+            # Auto selects Apple Metal (MPS) on supported M1/M2/M3/M4 Macs,
+            # otherwise it falls back to CPU.
+            process_video(
+                Path(self.source),
+                Path(self.destination),
+                "auto",
+                progress_callback=self.report_progress,
+            )
             self.succeeded.emit(self.destination)
         except Exception as exc:
-            self.failed.emit(str(exc))
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
 
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("ClearFrame AI")
-        self.resize(680, 430)
+        self.resize(700, 470)
         self.worker = None
 
         root = QWidget()
@@ -41,7 +55,8 @@ class MainWindow(QMainWindow):
         heading.setStyleSheet("font-size: 27px; font-weight: 700;")
         layout.addWidget(heading)
         layout.addWidget(QLabel(
-            "Remove a person's background locally. The AI model is included with this app."
+            "Remove a person's background locally. On Apple Silicon, ClearFrame tries "
+            "Apple Metal GPU acceleration and falls back to CPU when unavailable."
         ))
 
         source_row = QHBoxLayout()
@@ -65,8 +80,9 @@ class MainWindow(QMainWindow):
         self.status = QLabel("Ready")
         layout.addWidget(self.status)
         self.progress = QProgressBar()
-        self.progress.setRange(0, 0)
-        self.progress.hide()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setFormat("Ready")
         layout.addWidget(self.progress)
 
         self.run_button = QPushButton("Remove Background")
@@ -75,7 +91,7 @@ class MainWindow(QMainWindow):
 
         self.log = QTextEdit()
         self.log.setReadOnly(True)
-        self.log.setPlaceholderText("Processing status appears here.")
+        self.log.setPlaceholderText("Processing stages, frame count and errors appear here.")
         layout.addWidget(self.log, 1)
         self.setCentralWidget(root)
 
@@ -112,24 +128,45 @@ class MainWindow(QMainWindow):
             self.output.setText(destination)
 
         self.run_button.setEnabled(False)
-        self.progress.show()
-        self.status.setText("Processing locally. Longer videos may take time…")
-        self.log.append("Starting AI background removal…")
+        self.progress.setRange(0, 0)
+        self.progress.setFormat("Working…")
+        self.status.setText("Starting local AI processing…")
+        self.log.append(f"Input: {source}")
+        self.log.append(f"Output: {destination}")
 
         self.worker = Worker(source, destination)
+        self.worker.status_changed.connect(self.on_status)
+        self.worker.progress_changed.connect(self.on_progress)
         self.worker.succeeded.connect(self.on_success)
         self.worker.failed.connect(self.on_failure)
         self.worker.start()
 
+    def on_status(self, message: str):
+        self.status.setText(message)
+        if not self.log.document().blockCount() or self.log.toPlainText().splitlines()[-1:] != [message]:
+            self.log.append(message)
+        if "Encoding" in message or "Loading" in message or "Checking" in message:
+            self.progress.setRange(0, 0)
+            self.progress.setFormat("Working…")
+
+    def on_progress(self, current: int, total: int):
+        self.progress.setRange(0, total)
+        self.progress.setValue(current)
+        self.progress.setFormat(f"{current} / {total} frames")
+
     def on_success(self, path: str):
-        self.progress.hide()
+        self.progress.setRange(0, 1)
+        self.progress.setValue(1)
+        self.progress.setFormat("Complete")
         self.run_button.setEnabled(True)
         self.status.setText("Finished")
         self.log.append(f"Saved: {path}")
         QMessageBox.information(self, "Finished", f"Transparent video saved to:\n{path}")
 
     def on_failure(self, message: str):
-        self.progress.hide()
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        self.progress.setFormat("Failed")
         self.run_button.setEnabled(True)
         self.status.setText("Processing failed")
         self.log.append(f"ERROR: {message}")
